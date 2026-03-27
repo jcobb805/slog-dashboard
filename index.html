@@ -179,6 +179,11 @@
   </div>
   <div class="card" style="margin-bottom:24px"><h3>All Expense Line Items by Month</h3><div class="scroll-table"><table id="expTable"></table></div></div>
   <div class="card"><h3>Expense Outlier Detection &mdash; Leases with Abnormal Expenses</h3><div class="scroll-table"><table id="outlierTable"></table></div></div>
+  <div class="card" style="margin-top:24px"><h3>Unit Economics &mdash; Aggregate Expense per BBL by LOS Line Item</h3><div class="grid2" style="margin-bottom:16px">
+    <div class="chart-container h400"><canvas id="unitCostAggChart"></canvas></div>
+    <div class="chart-container h400"><canvas id="unitCostTrendChart"></canvas></div>
+  </div><div class="scroll-table"><table id="unitCostAggTable"></table></div></div>
+  <div class="card" style="margin-top:24px"><h3>Unit Economics &mdash; Total Expense per BBL by Lease by Month</h3><div class="scroll-table"><table id="unitCostLeaseTable"></table></div></div>
 </div>
 
 <!-- NOI -->
@@ -549,6 +554,88 @@ function renderAll() {
     ohtml += '</tbody>';
     document.getElementById('outlierTable').innerHTML = ohtml;
   })();
+
+    // ── Unit Economics: $/BBL ────────────────────────────────────────
+    const compOilByMonth = sumArrays(FL.map(l => l.production.oil || [0,0,0,0,0,0]));
+    const ytdOilTotal = sumArr(compOilByMonth);
+
+    // Aggregate expense by LOS line item, then convert to $/BBL
+    const aggUnitCosts = {};
+    for (const l of FL) {
+      for (const [desc, data] of Object.entries(l.expenses)) {
+        if (!aggUnitCosts[desc]) aggUnitCosts[desc] = { acct: data.acct, values: [0,0,0,0,0,0], ytd: 0 };
+        aggUnitCosts[desc].values = aggUnitCosts[desc].values.map((v,i) => v + ((data.values||[])[i]||0));
+        aggUnitCosts[desc].ytd += (data.ytd||0);
+      }
+    }
+    const aggUnitPerBbl = {};
+    for (const [desc, data] of Object.entries(aggUnitCosts)) {
+      aggUnitPerBbl[desc] = {
+        acct: data.acct,
+        values: data.values.map((v,i) => compOilByMonth[i] > 0 ? v / compOilByMonth[i] : 0),
+        ytd: ytdOilTotal > 0 ? data.ytd / ytdOilTotal : 0
+      };
+    }
+
+    // Aggregate rollup table by LOS line item
+    const sortedUnit = Object.entries(aggUnitPerBbl).sort((a,b) => b[1].ytd - a[1].ytd);
+    let uhtml = '<thead><tr><th>Acct</th><th>LOS Line Item</th>';
+    MONTHS.forEach(m => uhtml += '<th class="num">' + m + '</th>');
+    uhtml += '<th class="num">YTD $/BBL</th></tr></thead><tbody>';
+    let totalPerBbl = [0,0,0,0,0,0];
+    let totalYtdPerBbl = 0;
+    for (const [desc, data] of sortedUnit) {
+      if (data.ytd < 0.01) continue;
+      uhtml += '<tr><td>' + data.acct + '</td><td>' + desc + '</td>';
+      data.values.forEach((v,i) => { totalPerBbl[i] += v; uhtml += '<td class="num">' + (v > 0 ? '$' + v.toFixed(2) : '-') + '</td>'; });
+      totalYtdPerBbl += data.ytd;
+      uhtml += '<td class="num"><strong>$' + data.ytd.toFixed(2) + '</strong></td></tr>';
+    }
+    uhtml += '<tr style="border-top:2px solid var(--accent)"><td></td><td><strong>TOTAL</strong></td>';
+    totalPerBbl.forEach(v => uhtml += '<td class="num"><strong>$' + v.toFixed(2) + '</strong></td>');
+    uhtml += '<td class="num"><strong>$' + totalYtdPerBbl.toFixed(2) + '</strong></td></tr></tbody>';
+    document.getElementById('unitCostAggTable').innerHTML = uhtml;
+
+    // Chart: top 15 expense categories by YTD $/BBL
+    const topUnit = sortedUnit.filter(([,d]) => d.ytd >= 0.01).slice(0, 15);
+    makeChart('unitCostAggChart', { type:'bar', data:{ labels:topUnit.map(([k])=>k), datasets:[{ label:'YTD $/BBL', data:topUnit.map(([,d])=>d.ytd), backgroundColor:COLORS, borderRadius:3 }]}, options:{ indexAxis:'y', responsive:true, maintainAspectRatio:false, plugins:{ legend:{display:false}, tooltip:{ callbacks:{ label:ctx=>'$' + ctx.raw.toFixed(2) + '/BBL' }}}, scales:{ x:{ ticks:{ callback:v=>'$'+v.toFixed(2) }}}}});
+
+    // Chart: total $/BBL trend by month
+    makeChart('unitCostTrendChart', { type:'line', data:{ labels:MONTHS, datasets:[{ label:'Total $/BBL', data:totalPerBbl, borderColor:'#ffa94d', backgroundColor:'rgba(255,169,77,.15)', fill:true, tension:.3, pointRadius:6, pointHoverRadius:10, borderWidth:3 }]}, options:{ responsive:true, maintainAspectRatio:false, plugins:{ legend:{display:false}, tooltip:{ callbacks:{ label:ctx=>'$' + ctx.raw.toFixed(2) + '/BBL' }}}, scales:{ y:{ ticks:{ callback:v=>'$'+v.toFixed(2) }}}}});
+
+    // Per-lease $/BBL table
+    const leaseUnit = FL.map(l => {
+      const oil = l.production.oil || [0,0,0,0,0,0];
+      const exp = l.totalExpenses || [0,0,0,0,0,0];
+      const perBbl = exp.map((v,i) => oil[i] > 0 ? v / oil[i] : null);
+      const ytdOilL = sumArr(oil);
+      const ytdExpL = sumArr(exp);
+      const ytdPerBbl = ytdOilL > 0 ? ytdExpL / ytdOilL : null;
+      return { name: l.leaseName, oil, perBbl, ytdOil: ytdOilL, ytdPerBbl };
+    }).filter(l => l.ytdOil > 0).sort((a,b) => (b.ytdPerBbl||0) - (a.ytdPerBbl||0));
+
+    let lhtml = '<thead><tr><th>Lease</th><th class="num">YTD BBLs</th>';
+    MONTHS.forEach(m => lhtml += '<th class="num">' + m + ' $/BBL</th>');
+    lhtml += '<th class="num">YTD $/BBL</th></tr></thead><tbody>';
+    for (const l of leaseUnit) {
+      lhtml += '<tr><td>' + l.name + '</td><td class="num">' + fmtN(l.ytdOil) + '</td>';
+      l.perBbl.forEach(v => {
+        if (v === null) { lhtml += '<td class="num" style="color:var(--muted)">-</td>'; }
+        else {
+          const cls = v > totalYtdPerBbl * 1.5 ? 'neg' : v < totalYtdPerBbl * 0.5 ? 'pos' : '';
+          lhtml += '<td class="num ' + cls + '">$' + v.toFixed(2) + '</td>';
+        }
+      });
+      if (l.ytdPerBbl === null) { lhtml += '<td class="num">-</td>'; }
+      else {
+        const cls = l.ytdPerBbl > totalYtdPerBbl * 1.5 ? 'neg' : l.ytdPerBbl < totalYtdPerBbl * 0.5 ? 'pos' : '';
+        lhtml += '<td class="num ' + cls + '"><strong>$' + l.ytdPerBbl.toFixed(2) + '</strong></td>';
+      }
+      lhtml += '</tr>';
+    }
+    lhtml += '</tbody>';
+    document.getElementById('unitCostLeaseTable').innerHTML = lhtml;
+
 
   // ── NOI ───────────────────────────────────────────────────────────
   (function() {
